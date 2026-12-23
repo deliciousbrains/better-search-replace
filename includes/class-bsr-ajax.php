@@ -193,8 +193,24 @@ class BSR_AJAX {
 
 		if ( isset( $args['select_tables'][ $step ] ) ) {
 
-			$result = $db->srdb( $args['select_tables'][ $step ], $page, $args );
-			$this->append_report( $args['select_tables'][ $step ], $result['table_report'], $args );
+			$table = $args['select_tables'][ $step ];
+
+			$result = $db->srdb( $table, $page, $args );
+			$this->append_report( $table, $result['table_report'], $args );
+
+			/*
+			 * Pin this table's page size into the run state on its first page so the
+			 * remaining requests for it use the same offsets. `bsr_data` is rebuilt
+			 * from this array and posted back by the browser, so the value survives
+			 * the round trip without any client-side change.
+			 */
+			if ( ! isset( $args['page_sizes'] ) || ! is_array( $args['page_sizes'] ) ) {
+				$args['page_sizes'] = array();
+			}
+
+			if ( ! isset( $args['page_sizes'][ $table ] ) ) {
+				$args['page_sizes'][ $table ] = $db->get_effective_page_size( $table );
+			}
 
 			if ( false === $result['table_complete'] ) {
 				++$page;
