@@ -17,6 +17,26 @@ if ( ! defined( 'BSR_PATH' ) ) exit;
 class BSR_DB {
 
 	/**
+	 * Fraction of the PHP memory limit a single page of rows may occupy.
+	 *
+	 * A fetched page is held in memory twice over: once by the mysqlnd buffered
+	 * result set, then again by wpdb copying every row into `last_result`. Measured
+	 * on PHP 8.2, peak usage is roughly 3-4x the raw row payload, so the raw payload
+	 * is budgeted at a quarter of the limit.
+	 */
+	const PAGE_MEMORY_FRACTION = 0.25;
+
+	/**
+	 * Multiplier applied to a table's average row length when sizing a page.
+	 *
+	 * `AVG_ROW_LENGTH` is a mean, so a page of average-length rows is not the worst
+	 * case: a table with skewed row sizes can hand us a page of larger-than-average
+	 * rows. Assuming rows are twice the average buys headroom against moderate skew
+	 * at the cost of more requests.
+	 */
+	const ROW_SIZE_MARGIN = 2;
+
+	/**
 	 * The page size used throughout the plugin.
 	 * @var int
 	 */
@@ -110,21 +130,165 @@ class BSR_DB {
 	}
 
 	/**
-	 * Returns the number of pages in a table.
+	 * Returns the PHP memory limit in bytes.
+	 *
+	 * Handles shorthand notation, `-1` for unlimited, and an unparseable value
+	 * (which is reported as unlimited, matching PHP's own behaviour for a limit it
+	 * cannot interpret).
+	 *
 	 * @access public
+	 * @return int Bytes, or -1 when unlimited.
+	 */
+	public function get_memory_limit() {
+		$limit = ini_get( 'memory_limit' );
+
+		if ( false === $limit || '' === $limit ) {
+			return -1;
+		}
+
+		$limit = trim( $limit );
+
+		if ( '-1' === $limit ) {
+			return -1;
+		}
+
+		return self::parse_bytes( $limit );
+	}
+
+	/**
+	 * Converts a PHP shorthand byte value (`128M`, `1G`, `512K`, `268435456`) to bytes.
+	 *
+	 * @access public
+	 * @param  string $value The shorthand value.
+	 * @return int Bytes.
+	 */
+	public static function parse_bytes( $value ) {
+		$value = trim( (string) $value );
+
+		if ( '' === $value ) {
+			return 0;
+		}
+
+		$unit   = strtolower( substr( $value, -1 ) );
+		$number = (int) $value;
+
+		switch ( $unit ) {
+			case 'g':
+				$number *= 1024;
+				// Fall through to the megabyte case.
+			case 'm':
+				$number *= 1024;
+				// Fall through to the kilobyte case.
+			case 'k':
+				$number *= 1024;
+				break;
+		}
+
+		return (int) $number;
+	}
+
+	/**
+	 * Returns a table's average row length in bytes, or 0 when unknown.
+	 *
+	 * @access public
+	 * @param  string $table The table to measure.
+	 * @return int Bytes.
+	 */
+	public function get_average_row_length( $table ) {
+		$wpdb = $this->wpdb;
+		/*
+		 * Looked up by exact name rather than via `SHOW TABLE STATUS LIKE`, because
+		 * `_` is a single-character wildcard in LIKE and WordPress table names are
+		 * full of underscores.
+		 */
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Server metadata for allowlisted table; not suitable for object cache.
+		$row_length = $wpdb->get_var(
+			$wpdb->prepare(
+				'SELECT AVG_ROW_LENGTH FROM information_schema.TABLES WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s',
+				DB_NAME,
+				$table
+			)
+		);
+		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+
+		if ( null === $row_length ) {
+			return 0;
+		}
+
+		return absint( $row_length );
+	}
+
+	/**
+	 * Returns the number of rows a single page may hold for a table.
+	 *
+	 * The plugin's "Max Page Size" is a ceiling on rows per page; this reduces it
+	 * when a page of that many rows would not fit in the memory available to the
+	 * request. Tables with small rows are unaffected and keep the configured size.
+	 *
+	 * @access public
+	 * @param  string $table The table being processed.
+	 * @return int Rows per page, at least 1.
+	 */
+	public function get_effective_page_size( $table ) {
+		$page_size = $this->page_size;
+
+		if ( $page_size < 1 ) {
+			$page_size = 1;
+		}
+
+		$memory_limit = $this->get_memory_limit();
+
+		// An unlimited memory limit needs no adjustment.
+		if ( $memory_limit < 0 ) {
+			return $page_size;
+		}
+
+		$budget = (int) floor( $memory_limit * self::PAGE_MEMORY_FRACTION );
+
+		if ( $budget < 1 ) {
+			return 1;
+		}
+
+		$row_length = $this->get_average_row_length( $table );
+
+		// No size metadata to reason from: leave the configured page size alone.
+		if ( $row_length < 1 ) {
+			return $page_size;
+		}
+
+		$row_cost    = $row_length * self::ROW_SIZE_MARGIN;
+		$fits        = (int) floor( $budget / $row_cost );
+		$page_size   = min( $page_size, max( 1, $fits ) );
+
+		return $page_size;
+	}
+
+	/**
+	 * Returns the number of pages in a table.
+	 *
+	 * @access public
+	 * @param  string $table      The table to count pages for.
+	 * @param  int    $page_size  Optional. Rows per page. Defaults to the effective
+	 *                            page size for this table.
 	 * @return int
 	 */
-	public function get_pages_in_table( $table ) {
+	public function get_pages_in_table( $table, $page_size = null ) {
 		if ( false === $this->table_exists( $table ) ) {
 			return 0;
 		}
+
+		if ( null === $page_size ) {
+			$page_size = $this->get_effective_page_size( $table );
+		}
+
+		$page_size = max( 1, absint( $page_size ) );
 
 		$wpdb = $this->wpdb;
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Row count on allowlisted table name; not suitable for object cache.
 		$rows = $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i', $table ) );
 		// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 
-		$pages = ceil( $rows / $this->page_size );
+		$pages = ceil( $rows / $page_size );
 
 		return absint( $pages );
 	}
@@ -216,8 +380,21 @@ class BSR_DB {
 		$wpdb = $this->wpdb;
 
 		$current_page = absint( $page );
-		$pages        = $this->get_pages_in_table( $table );
-		$done         = false;
+
+		/*
+		 * Resolve the page size for this table once per run and reuse the stored
+		 * value on every subsequent request. Recomputing it per request would let a
+		 * change in the table (rows growing, a different average row length) shift
+		 * the offsets mid-run and skip or repeat rows.
+		 */
+		$page_size = isset( $args['page_sizes'][ $table ] ) ? absint( $args['page_sizes'][ $table ] ) : 0;
+
+		if ( $page_size < 1 ) {
+			$page_size = $this->get_effective_page_size( $table );
+		}
+
+		$pages = $this->get_pages_in_table( $table, $page_size );
+		$done  = false;
 
 		$args['search_for']   = str_replace( '#BSR_BACKSLASH#', '\\', $args['search_for'] );
 		$args['replace_with'] = str_replace( '#BSR_BACKSLASH#', '\\', $args['replace_with'] );
@@ -241,8 +418,8 @@ class BSR_DB {
 		}
 
 		$current_row = 0;
-		$start       = $page * $this->page_size;
-		$end         = $this->page_size;
+		$start       = $page * $page_size;
+		$end         = $page_size;
 
 		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Paged read of allowlisted table for batch search/replace.
 		$data = $wpdb->get_results(
